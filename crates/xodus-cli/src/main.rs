@@ -194,6 +194,8 @@ enum SubCommand {
     Logout {
         #[arg(long, default_value_t = false, help = "Remove device license")]
         device: bool,
+        #[arg(long, conflicts_with_all = ["device", "player"], help = "Sign out all active Microsoft accounts while keeping the device registration")]
+        accounts: bool,
         #[arg(long, default_value_t = false, help = "Sign out only the Xbox player account")]
         player: bool,
     },
@@ -709,7 +711,7 @@ async fn run_main() -> ExitCode {
         SubCommand::GameActivity { title_id, json } => commands::game_activity::run(&tokens, title_id, json).await,
         SubCommand::Achievements { title_id, json } => commands::achievements::run(&tokens, title_id, json).await,
         SubCommand::Login { player, reauth } => commands::login::run(&client, &tokens, player, reauth).await,
-        SubCommand::Logout { device, player } => commands::logout::run(&tokens, device, player).await,
+        SubCommand::Logout { device, accounts, player } => commands::logout::run(&tokens, device, accounts, player).await,
         SubCommand::Extract {
             path,
             destination,
@@ -826,6 +828,14 @@ fn saved_account_json(enabled:bool,accounts:Vec<String>,active:Option<String>)->
 #[cfg(test)]
 mod account_cli_tests {
     use super::*;
+    #[test]
+    fn account_logout_cannot_be_combined_with_device_reset_or_player_logout() {
+        assert!(matches!(CliArgs::try_parse_from(["xodus-cli", "logout", "--accounts"]).unwrap().command,
+            Some(SubCommand::Logout { accounts: true, device: false, player: false })));
+        for flag in ["--device", "--player"] {
+            assert!(CliArgs::try_parse_from(["xodus-cli", "logout", "--accounts", flag]).is_err());
+        }
+    }
     #[test]
     fn account_cli_json_and_help_preserve_single_and_player_only_contract(){
         use clap::CommandFactory;

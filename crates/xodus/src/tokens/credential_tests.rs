@@ -400,3 +400,22 @@ async fn credential_valid_initialization_preserves_identity_and_tokens_without_n
         .unwrap();
     assert_eq!(*backend.values.lock().unwrap(), before);
 }
+
+#[test]
+fn credential_account_logout_preserves_the_registered_device() {
+    let (_, manager) = setup();
+    manager.save_device_license(&device()).unwrap();
+    manager
+        .save_device_token(
+            super::PASSPORT_STS.into(),
+            Token::Compact("synthetic-device-token".into()),
+        )
+        .unwrap();
+    manager.save_user(&user("synthetic")).unwrap();
+    manager.remove_persistent().unwrap();
+    assert!(manager.get_user().is_err());
+    assert!(manager.get_device_sts_token().is_err());
+    assert_eq!(manager.get_device_license().unwrap().device_id, "synthetic");
+    manager.remove_all_accounts_and_device().unwrap();
+    assert!(manager.get_device_license().is_err());
+}
