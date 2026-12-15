@@ -12,6 +12,7 @@ use crate::simple_context::SimpleContext;
 const FAIL: u32 = 0x80004005;
 const INVALID: u32 = 0x80070057;
 const DENIED: u32 = 0x80070005;
+const SESSION_BINDING_REQUEST: &[u8] = b"<StoreLicenseSessionRequest/>";
 
 /// One read-only batch, bounded independently of the license-token call.
 const COLLECTION_URL: &str = "https://collections.md.mp.microsoft.com/v7.0/collections/sdkQuery";
@@ -221,6 +222,13 @@ async fn sdk_query(
 }
 
 pub async fn handle(context: &SimpleContext, body: &[u8]) -> StoreLicenseTokenResponse {
+    if body == SESSION_BINDING_REQUEST {
+        let binding = context.tokens().user_token_snapshot_role(xodus::tokens::AccountRole::License)
+            .ok().map(|snapshot| snapshot.cache_binding());
+        let hresult = if binding.is_some() { 0 } else { DENIED };
+        return StoreLicenseTokenResponse { hresult, token: String::new(), collection_metadata: None,
+            session_binding: binding };
+    }
     let request = std::str::from_utf8(body).ok()
         .and_then(|text| quick_xml::de::from_str::<StoreLicenseTokenRequest>(text).ok());
     let result = match request {
@@ -229,14 +237,16 @@ pub async fn handle(context: &SimpleContext, body: &[u8]) -> StoreLicenseTokenRe
         _ => Err(INVALID),
     };
     match result {
-        Ok((token, collection_metadata)) => {
-            let mut response = StoreLicenseTokenResponse { hresult: 0, token, collection_metadata };
+        Ok((token, collection_metadata, session_binding)) => {
+            let mut response = StoreLicenseTokenResponse { hresult: 0, token, collection_metadata,
+                session_binding: Some(session_binding) };
             fit_bridge_frame(&mut response);
             response
         }
         Err(hresult) => {
             tracing::warn!(hresult, "Store license token request failed");
-            StoreLicenseTokenResponse { hresult, token: String::new(), collection_metadata: None }
+            StoreLicenseTokenResponse { hresult, token: String::new(), collection_metadata: None,
+                session_binding: None }
         }
     }
 }
@@ -252,7 +262,7 @@ fn fit_bridge_frame(response: &mut StoreLicenseTokenResponse) {
 }
 
 async fn issue(context: &SimpleContext, request: StoreLicenseTokenRequest)
-    -> Result<(String, Option<StoreCollectionMetadata>), u32>
+    -> Result<(String, Option<StoreCollectionMetadata>, String), u32>
 {
     let deadline = tokio::time::Instant::now() + COLLECTION_BUDGET;
     let include_collection_data = request.include_collection_data;
@@ -263,6 +273,7 @@ async fn issue(context: &SimpleContext, request: StoreLicenseTokenRequest)
     };
     let device = context.device_token.as_ref().ok_or(DENIED)?.clone();
     let snapshot=context.tokens().user_token_snapshot_role(xodus::tokens::AccountRole::License).map_err(|_|DENIED)?;
+    let session_binding = snapshot.cache_binding();
     let Token::Legacy(user_sts)=snapshot.token() else{return Err(DENIED)};
     let account=snapshot.user().ok_or(DENIED)?.clone();
     let puid = account.puid.clone();
@@ -321,7 +332,7 @@ async fn issue(context: &SimpleContext, request: StoreLicenseTokenRequest)
     } else {
         None
     };
-    Ok((response.license_token, collection_metadata))
+    Ok((response.license_token, collection_metadata, session_binding))
 }
 
 fn user_ticket_type(token_type: &str) -> bool {
@@ -587,12 +598,59 @@ mod tests {
             collection_metadata: Some(StoreCollectionMetadata { items: vec![StoreCollectionItem {
                 product_id: "9N4PT8HGCDHQ".into(), sku_id: "0010".into(),
                 acquired_date: 1767225600, start_date: 0, end_date: 1893456000,
-            }] }) };
+            }] }), session_binding: None };
         let text = quick_xml::se::to_string(&response).unwrap();
         assert!(text.contains("<CollectionMetadata><Item><ProductId>9N4PT8HGCDHQ</ProductId><SkuId>0010</SkuId>"));
         assert!(text.contains("<AcquiredDate>1767225600</AcquiredDate>"));
-        let plain = StoreLicenseTokenResponse { hresult: 0, token: "synthetic".into(), collection_metadata: None };
+        let plain = StoreLicenseTokenResponse { hresult: 0, token: "synthetic".into(), collection_metadata: None,
+            session_binding: None };
         assert!(!quick_xml::se::to_string(&plain).unwrap().contains("CollectionMetadata"));
+    }
+
+    #[tokio::test]
+    async fn session_binding_request_returns_local_binding_without_a_token() {
+        use std::sync::Arc;
+        use xodus::models::secrets::{LegacyToken, Token};
+        use xodus::tokens::{TokenManager, PASSPORT_STS};
+
+        let tokens = Arc::new(TokenManager::with_memory());
+        tokens.save_user_token(PASSPORT_STS.into(), Token::Compact("synthetic".into())).unwrap();
+        let device = LegacyToken {
+            key_name: None,
+            token: "unused-synthetic-device".into(),
+            binary_secret: None,
+            tpm_key: None,
+            lifetime: soap::Timestamp {
+                id: None,
+                created: "2026-01-01T00:00:00Z".into(),
+                expires: "2027-01-01T00:00:00Z".into(),
+            },
+        };
+        let context = SimpleContext::new(device, tokens);
+        let reply = handle(&context, SESSION_BINDING_REQUEST).await;
+        assert_eq!(reply.hresult, 0);
+        assert!(reply.token.is_empty());
+        assert!(reply.session_binding.as_deref().is_some_and(|value| value.starts_with("license:")));
+        let xml = quick_xml::se::to_string(&reply).unwrap();
+        assert!(xml.contains("<SessionBinding>license:"));
+        assert!(!xml.contains("<Token>"));
+        let missing = SimpleContext::new(
+            LegacyToken {
+                key_name: None,
+                token: "unused-synthetic-device".into(),
+                binary_secret: None,
+                tpm_key: None,
+                lifetime: soap::Timestamp {
+                    id: None,
+                    created: "2026-01-01T00:00:00Z".into(),
+                    expires: "2027-01-01T00:00:00Z".into(),
+                },
+            },
+            Arc::new(TokenManager::with_memory()),
+        );
+        let denied = handle(&missing, SESSION_BINDING_REQUEST).await;
+        assert_eq!(denied.hresult, DENIED);
+        assert!(denied.session_binding.is_none());
     }
 
     #[test]
@@ -601,7 +659,7 @@ mod tests {
             collection_metadata: Some(StoreCollectionMetadata { items: (0..128).map(|index| StoreCollectionItem {
                 product_id: format!("{index:012}"), sku_id: "0010".into(),
                 acquired_date: 1767225600, start_date: 0, end_date: 1893456000,
-            }).collect() }) };
+            }).collect() }), session_binding: None };
         fit_bridge_frame(&mut response);
         assert!(response.collection_metadata.is_none());
         assert_eq!(response.token.len(), 48000);
@@ -609,7 +667,7 @@ mod tests {
             collection_metadata: Some(StoreCollectionMetadata { items: vec![StoreCollectionItem {
                 product_id: "9N4PT8HGCDHQ".into(), sku_id: "0010".into(),
                 acquired_date: 1767225600, start_date: 0, end_date: 1893456000,
-            }] }) };
+            }] }), session_binding: None };
         fit_bridge_frame(&mut small);
         assert!(small.collection_metadata.is_some());
     }

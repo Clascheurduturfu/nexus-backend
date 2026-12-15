@@ -64,4 +64,8 @@ pub struct StoreLicenseTokenResponse {
     /// ownership proof; the SDK applies it only after receipt verification.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collection_metadata: Option<StoreCollectionMetadata>,
+    /// Opaque local session identity for binding an already verified SDK result
+    /// to the backend account/session that issued it. Never sent to Microsoft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_binding: Option<String>,
 }
