@@ -86,6 +86,18 @@
       "approvedBy": "domsvoboda",
       "realGameTest": true,
       "evidence": "Explicit maintainer authorization on 2026-12-09 after review of the English notes and hands-on confirmation of Redfall and South of Midnight with the matching Standard runtime and this backend. The explicit main Linux x86_64 build, native tests and candidate packaging passed. Verified original manifest and asset digests, binary and source SHA-512 pairs, packaged member hashes, recipe provenance and the saved-players capability. No live CachyOS or account-switching claim. Promote the exact immutable Nexus candidate only, not Latest. Retain the Electron backend channel."
+    },
+    {
+      "kind": "backend",
+      "repository": "domsvoboda/nexus-backend",
+      "runId": "49894765944",
+      "commit": "32916e18f83cbf065294454d53ee6367744694bb",
+      "manifestSha256": "1dabb949535fba3e36f053b84e2cc58bc4523aa7a3de96358b5e29021e128f99",
+      "notesSha256": "906f640ba9c9b66cbe6a20a993d62565c3b887583a4f0ad9576cf088b67def2d",
+      "approved": true,
+      "approvedBy": "domsvoboda",
+      "realGameTest": true,
+      "evidence": "Explicit maintainer approval to publish the tested December release candidates, with both runtimes public before backend and launcher last. The exact x86_64 main candidate passed its GitHub Actions build and native tests; the candidate manifest, package/source hashes, metadata and packaged members were verified. The exact CLI reported 0.2.22, advertised the read-only offline check, and passed an account-free portable provider probe. In separate isolated profiles, the exact AppImage and backend selected the original Standard bf564c37 and CachyOS be24f34f candidates, rendered Redfall's menu on each, and returned cleanly after normal close with Xbox cloud saves disabled. The exact launcher/backend pair preserved a synthetic recovered checkpoint across two Core starts. No live transfer on this exact pair, gameplay mission, online match or cloud sync is claimed. Promote these original CI bytes only; leave backend-v0.2.16 as the legacy Latest release."
     }
   ]
 }
