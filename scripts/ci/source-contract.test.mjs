@@ -64,7 +64,7 @@ test('only an explicit main dispatch builds candidates; source pushes run checks
 });
 
 test('the native version and both executable package versions agree', () => {
-  assert.equal(config.version,'0.2.21');
+  assert.equal(config.version,'0.2.22');
   assert.deepEqual({credentialFormat,minimumLauncher,sdkBaseVersion,accountStatus},{credentialFormat:'nexus-portable-v1',minimumLauncher:'0.6.0',sdkBaseVersion:'0.2.15',accountStatus:'read-only-stdio-v1'});
   for (const name of ['xodus-cli','xodus-service']) {
     const expected=`name = "${name}"\nversion = "${config.version}"`;
