@@ -5,16 +5,62 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
 };
+
+const JOURNAL_NAME: &str = ".nexus-streaming-v1.jsonl";
+// Match the native launcher. A Linux output path fits in PATH_MAX even when
+// its JSON spelling needs up to six bytes per path byte, plus record fields.
+const MAX_RECORD: usize = 32 * 1024;
 
 pub(super) struct Journal {
     root: PathBuf,
     identity: String,
-    entries: serde_json::Map<String, serde_json::Value>,
+    entries: HashMap<String, Checkpoint>,
 }
 
 pub(super) struct Identity(String);
+
+struct Checkpoint {
+    offset: u64,
+    tail: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct JournalStamp {
+    inode: (u64, u64),
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl JournalStamp {
+    fn read(info: &fs::Metadata) -> io::Result<Self> {
+        if !info.is_file() || info.nlink() != 1 {
+            return Err(io::Error::other("unsafe package checkpoint file"));
+        }
+        Ok(Self {
+            inode: (info.dev(), info.ino()),
+            len: info.len(),
+            modified: (info.mtime(), info.mtime_nsec()),
+            changed: (info.ctime(), info.ctime_nsec()),
+        })
+    }
+}
+
+/// A checked replay is read-only until the caller has checked every root.
+struct Replay {
+    journal: Journal,
+    original: Option<JournalStamp>,
+}
+
+impl Replay {
+    fn finish(self) -> io::Result<Journal> {
+        self.journal.compact(self.original)?;
+        Ok(self.journal)
+    }
+}
 
 /// A data sync completed on this exact output inode before its journal entry.
 /// Fields are private so callers cannot claim that unsynced bytes are durable.
@@ -297,54 +343,83 @@ impl Journal {
         content: &str,
         files: &HashMap<String, SegmentFile>,
     ) -> io::Result<Self> {
-        Self::open_with_identity(root, &Self::identity(content, files)?)
+        Self::replay(root, &Self::identity(content, files)?, files)?.finish()
     }
 
-    pub(super) fn open_with_identity(root: &Path, identity: &Identity) -> io::Result<Self> {
-        let identity = identity.0.clone();
-        let path = target(root, ".nexus-streaming-v1.jsonl")?;
-        let mut entries = serde_json::Map::new();
-        if let Ok(file) = File::open(&path) {
-            // A torn final append is ignored; previously synced records survive.
-            for line in std::io::BufReader::new(file.take(64 * 1024 * 1024)).split(b'\n') {
-                let Ok(line) = line else {
-                    break;
-                };
-                if line.len() > 4096 {
-                    continue;
-                }
-                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) {
-                    if value["schema"] == 1 && value["identity"].as_str() == Some(identity.as_str())
-                    {
-                        if let Some(name) = value["file"].as_str() {
-                            entries.insert(name.to_owned(), value["checkpoint"].clone());
-                        }
-                    }
-                }
-            }
-        }
-        let journal = Self {
-            root: root.to_owned(),
-            identity,
-            entries,
+    pub(super) fn open_package(
+        root: &Path,
+        stage: Option<&Path>,
+        identity: &Identity,
+        files: &HashMap<String, SegmentFile>,
+    ) -> io::Result<(Self, Option<Self>)> {
+        let installed = Self::replay(root, identity, files)?;
+        let staged = stage.map(|stage| Self::replay(stage, identity, files)).transpose()?;
+        Ok((installed.finish()?, staged.map(Replay::finish).transpose()?))
+    }
+
+    fn replay(
+        root: &Path,
+        identity: &Identity,
+        files: &HashMap<String, SegmentFile>,
+    ) -> io::Result<Replay> {
+        use rustix::fs::{open, Mode, OFlags};
+        let path = target(root, JOURNAL_NAME)?;
+        let mut journal = Self { root: root.to_owned(), identity: identity.0.clone(), entries: HashMap::new() };
+        let file = match open(&path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return Ok(Replay { journal, original: None }),
+            Err(error) => return Err(error.into()),
         };
-        journal.compact()?;
-        Ok(journal)
+        let before = JournalStamp::read(&file.metadata()?)?;
+        // Read the complete captured length, not an arbitrary prefix. Bound
+        // temporary memory per record and retained entries by the verified layout.
+        let mut reader = io::BufReader::new((&file).take(before.len));
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "invalid package checkpoint record");
+        let mut line = Vec::new();
+        let mut consumed = 0;
+        loop {
+            line.clear();
+            let count = reader.by_ref().take(MAX_RECORD as u64 + 1).read_until(b'\n', &mut line)?;
+            if count == 0 { break; }
+            consumed += count as u64;
+            let terminated = line.last() == Some(&b'\n');
+            if terminated { line.pop(); }
+            if line.len() > MAX_RECORD { return Err(bad()); }
+            if line.iter().all(u8::is_ascii_whitespace) { continue; }
+            let row: serde_json::Value = match serde_json::from_slice(&line) {
+                Ok(row) => row,
+                // A torn append is recoverable only at the end of the actual
+                // unchanged file. A complete final JSON record still counts.
+                Err(error) if !terminated && consumed == before.len && error.is_eof() => break,
+                Err(_) => return Err(bad()),
+            };
+            if row["schema"] != 1 { return Err(bad()); }
+            if row["identity"].as_str().ok_or_else(bad)? != journal.identity { continue; }
+            let name = row["file"].as_str().ok_or_else(bad)?;
+            let Some(spec) = files.get(name) else { continue; };
+            let offset = row["checkpoint"]["offset"].as_u64()
+                .filter(|offset| *offset <= spec.length && (*offset == spec.length || *offset % 4096 == 0))
+                .ok_or_else(bad)?;
+            let tail = row["checkpoint"]["tailSha256"].as_str()
+                .filter(|tail| tail.len() == 64 && tail.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+                .ok_or_else(bad)?;
+            journal.entries.insert(name.to_owned(), Checkpoint { offset, tail: tail.into() });
+        }
+        if consumed != before.len || JournalStamp::read(&file.metadata()?)? != before {
+            return Err(io::Error::other("the package checkpoint changed during recovery"));
+        }
+        Ok(Replay { journal, original: Some(before) })
     }
 
     pub(super) fn offset(&self, name: &str, length: u64) -> u64 {
         let Some(entry) = self.entries.get(name) else {
             return 0;
         };
-        let Some(offset) = entry["offset"]
-            .as_u64()
-            .filter(|v| *v <= length && (*v == length || *v % 4096 == 0))
-        else {
-            return 0;
-        };
+        let offset = entry.offset;
+        if offset > length || (offset != length && offset % 4096 != 0) { return 0; }
         let valid = target(&self.root, name)
             .and_then(|path| tail(&path, offset))
-            .is_ok_and(|digest| entry["tailSha256"].as_str() == Some(digest.as_str()));
+            .is_ok_and(|digest| entry.tail == digest);
         if valid { offset } else { 0 }
     }
 
@@ -366,44 +441,44 @@ impl Journal {
     }
 
     fn append_checkpoint(&mut self, name: &str, file: &Path, offset: u64) -> io::Result<()> {
-        let digest = tail(&file, offset)?;
-        let entry = serde_json::json!({"offset": offset, "tailSha256": digest});
-        let path = target(&self.root, ".nexus-streaming-v1.jsonl")?;
+        let entry = Checkpoint { offset, tail: tail(file, offset)? };
+        let record = self.record(name, &entry)?;
+        let path = target(&self.root, JOURNAL_NAME)?;
         let mut out = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)?;
-        writeln!(out, "{}", self.record(name, &entry))?;
+        writeln!(out, "{record}")?;
         out.sync_all()?;
         self.entries.insert(name.to_owned(), entry);
         Ok(())
     }
 
-    fn record(&self, name: &str, entry: &serde_json::Value) -> serde_json::Value {
-        serde_json::json!({"schema":1, "identity":self.identity, "file":name, "checkpoint":entry})
+    fn record(&self, name: &str, entry: &Checkpoint) -> io::Result<String> {
+        let record = serde_json::json!({"schema":1, "identity":self.identity, "file":name,
+            "checkpoint":{"offset":entry.offset,"tailSha256":entry.tail}}).to_string();
+        if record.len() > MAX_RECORD { return Err(io::Error::other("package checkpoint record is too large")); }
+        Ok(record)
     }
 
-    fn compact(&self) -> io::Result<()> {
-        let path = self.root.join(".nexus-streaming-v1.jsonl");
-        let temp = self
-            .root
-            .join(format!(".nexus-streaming-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| {
-            let mut out = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?;
-            for (name, entry) in &self.entries {
-                writeln!(out, "{}", self.record(name, entry))?;
-            }
-            out.sync_all()?;
-            fs::rename(&temp, &path)?;
-            File::open(&self.root)?.sync_all()
-        })();
-        if result.is_err() {
-            fs::remove_file(&temp).ok();
+    fn compact(&self, original: Option<JournalStamp>) -> io::Result<()> {
+        let path = self.root.join(JOURNAL_NAME);
+        let mut temp = tempfile::Builder::new().prefix(".nexus-streaming-").suffix(".tmp").tempfile_in(&self.root)?;
+        for (name, entry) in &self.entries {
+            writeln!(temp, "{}", self.record(name, entry)?)?;
         }
-        result
+        temp.as_file().sync_all()?;
+        let current = match fs::symlink_metadata(&path) {
+            Ok(info) => Some(JournalStamp::read(&info)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        if current != original { return Err(io::Error::other("the package checkpoint changed during recovery")); }
+        // The destination lock serializes cooperating downloaders. The stamp
+        // detects prior outside edits; replacement itself is not a CAS.
+        if original.is_some() { temp.persist(&path).map_err(|error| error.error)?; }
+        else { temp.persist_noclobber(&path).map_err(|error| error.error)?; }
+        File::open(&self.root)?.sync_all()
     }
 }
 
@@ -422,6 +497,111 @@ fn tail(path: &Path, offset: u64) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn replay_fixture() -> (tempfile::TempDir, HashMap<String, SegmentFile>, Identity) {
+        let root = tempfile::tempdir().unwrap();
+        let files = ["early.bin", "late.exe"].into_iter().map(|name| {
+            fs::write(root.path().join(name), vec![21; 8192]).unwrap();
+            (name.to_owned(), SegmentFile { offset: 0, length: 8192, data_hashs: vec![], keep_encrypted: true })
+        }).collect();
+        let identity = Journal::identity("journal fixture", &files).unwrap();
+        (root, files, identity)
+    }
+
+    fn fixture_record(root: &Path, identity: &Identity, name: &str, offset: u64) -> String {
+        serde_json::json!({"schema":1,"identity":identity.0,"file":name,
+            "checkpoint":{"offset":offset,"tailSha256":tail(&root.join("early.bin"),offset).unwrap()}}).to_string()
+    }
+
+    #[test]
+    fn streaming_resume_replays_and_compacts_records_after_sixty_four_mib() {
+        let (root, files, identity) = replay_fixture();
+        let root = root.path();
+        let path = root.join(JOURNAL_NAME);
+        let mut out = io::BufWriter::new(File::create(&path).unwrap());
+        let mut filler = fixture_record(root, &identity, "early.bin", 4096).into_bytes();
+        filler.resize(MAX_RECORD, b' ');
+        filler.push(b'\n');
+        writeln!(out, "{}", fixture_record(root, &identity, "late.exe", 4096)).unwrap();
+        for _ in 0..=(64 * 1024 * 1024 / filler.len()) { out.write_all(&filler).unwrap(); }
+        // A later matching record must win, even when it is on the other side
+        // of the old limit; ignore names outside the verified package layout.
+        writeln!(out, "{}", fixture_record(root, &identity, "not-in-layout", 8192)).unwrap();
+        write!(out, "{}", fixture_record(root, &identity, "late.exe", 8192)).unwrap();
+        out.flush().unwrap();
+        drop(out);
+        assert!(fs::metadata(&path).unwrap().len() > 64 * 1024 * 1024);
+        let (journal, _) = Journal::open_package(root, None, &identity, &files).unwrap();
+        assert_eq!(journal.entries.len(), 2);
+        assert_eq!(journal.offset("early.bin", 8192), 4096);
+        assert_eq!(journal.offset("late.exe", 8192), 8192);
+        assert!(fs::metadata(&path).unwrap().len() < 1024);
+        let (reopened, _) = Journal::open_package(root, None, &identity, &files).unwrap();
+        assert_eq!(reopened.offset("late.exe", 8192), 8192);
+        assert_eq!(fs::read(root.join("late.exe")).unwrap(), vec![21; 8192]);
+    }
+
+    #[test]
+    fn streaming_resume_rejects_bad_stage_without_replacing_either_journal() {
+        let (root, files, identity) = replay_fixture();
+        let root = root.path();
+        let stage = root.join("stage");
+        fs::create_dir(&stage).unwrap();
+        let installed = root.join(JOURNAL_NAME);
+        let staged = stage.join(JOURNAL_NAME);
+        let record = fixture_record(root, &identity, "early.bin", 4096);
+        let original = format!("{record}\n{record}\n");
+        fs::write(&installed, &original).unwrap();
+        for bad in ["{broken}\n".to_owned(), "{broken}".into(), "x".repeat(MAX_RECORD + 1), format!("{}\n", fixture_record(root, &identity, "early.bin", 1))] {
+            let bytes = format!("{record}\n{bad}");
+            fs::write(&staged, &bytes).unwrap();
+            assert!(Journal::open_package(root, Some(&stage), &identity, &files).is_err());
+            assert_eq!(fs::read_to_string(&installed).unwrap(), original);
+            assert_eq!(fs::read_to_string(&staged).unwrap(), bytes);
+            assert_eq!(fs::read(root.join("early.bin")).unwrap(), vec![21; 8192]);
+        }
+        // Distinguish an actually torn append from a malformed full record.
+        let animal = "🐈".as_bytes();
+        for torn in [b"{\"schema\":".as_slice(), &[b"{\"file\":\"".as_slice(), &animal[..2]].concat()] {
+            fs::write(&installed, &[record.as_bytes(), b"\n", torn].concat()).unwrap();
+            let (recovered, _) = Journal::open_package(root, None, &identity, &files).unwrap();
+            assert_eq!(recovered.offset("early.bin", 8192), 4096);
+            assert_eq!(fs::read_to_string(&installed).unwrap(), format!("{record}\n"));
+        }
+    }
+
+    #[test]
+    fn streaming_resume_keeps_legacy_paths_with_long_json_encodings() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let name = format!("{}\\late.exe", ["part0123456789abc"; 210].join("\\"));
+        let file = target(root, &name).unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, vec![71; 8192]).unwrap();
+        let files = HashMap::from([(name.clone(), SegmentFile {
+            offset: 0, length: 8192, data_hashs: vec![], keep_encrypted: true,
+        })]);
+        let mut journal = Journal::open(root, "long path fixture", &files).unwrap();
+        journal.checkpoint(&name, 8192).unwrap();
+        assert!(fs::metadata(root.join(JOURNAL_NAME)).unwrap().len() > 4096);
+        let reopened = Journal::open(root, "long path fixture", &files).unwrap();
+        assert_eq!(reopened.offset(&name, 8192), 8192);
+    }
+
+    #[test]
+    fn streaming_resume_does_not_compact_a_changed_snapshot() {
+        let (root, files, identity) = replay_fixture();
+        let root = root.path();
+        let path = root.join(JOURNAL_NAME);
+        let record = fixture_record(root, &identity, "early.bin", 4096);
+        fs::write(&path, format!("{record}\n")).unwrap();
+        let replay = Journal::replay(root, &identity, &files).unwrap();
+        let new_bytes = format!("{record}\n{}\n", fixture_record(root, &identity, "late.exe", 8192));
+        fs::write(&path, &new_bytes).unwrap();
+        assert!(replay.finish().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), new_bytes);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+    }
 
     #[tokio::test]
     async fn streaming_resume_synced_proof_binds_exact_output_and_preserves_legacy_journal() {
@@ -488,10 +668,10 @@ mod tests {
             let record = serde_json::json!({"schema":1,"identity":legacy_identity("package",&files),
                 "file":"a.bin","checkpoint":{"offset":4096,"tailSha256":tail(&path,4096).unwrap()}});
             fs::write(root.path().join(".nexus-streaming-v1.jsonl"), format!("{record}\n")).unwrap();
-            let journal = Journal::open_with_identity(root.path(), &identity).unwrap();
+            let journal = Journal::replay(root.path(), &identity, &files).unwrap().finish().unwrap();
             assert_eq!(journal.offset("a.bin",8192),4096);
             let other = Journal::identity("changed", &files).unwrap();
-            assert_eq!(Journal::open_with_identity(root.path(), &other).unwrap().offset("a.bin",8192),0);
+            assert_eq!(Journal::replay(root.path(), &other, &files).unwrap().finish().unwrap().offset("a.bin",8192),0);
         }
     }
 
