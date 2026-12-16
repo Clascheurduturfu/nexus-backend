@@ -322,41 +322,52 @@ async fn fetch_online(
         return Err(other("Unspported user token".to_string()));
     };
 
-    let ms_device_token = xodus::api::live::exchange_device_token(
-        client,
-        dev_token.clone(),
-        "{d6d5a677-0872-4ab0-9442-bb792fce85c5}".to_string(),
+    let client_id = "{d6d5a677-0872-4ab0-9442-bb792fce85c5}".to_string();
+    let licensing_policies = [(
         "www.microsoft.com".to_owned(),
         Some(soap::PolicyReference::mbi_ssl()),
-    )
-    .await
-    .map_err(|error| {
-        ticket_failure(
-            &error,
-            "Microsoft device-ticket request failed. Check your connection and sign-in.",
-        )
-    })?;
-
-    let user_token = xodus::api::live::exchange_user_token(
-        client,
-        legacy,
-        user.username.clone(),
-        dev_token,
-        None,
-        Some("Silent".to_string()),
-        "{d6d5a677-0872-4ab0-9442-bb792fce85c5}".to_string(),
-        &[(
-            "www.microsoft.com".to_owned(),
-            Some(soap::PolicyReference::mbi_ssl()),
-        )],
-    )
-    .await
-    .map_err(|error| {
-        ticket_failure(
-            &error,
-            "Microsoft user-ticket request failed. Check your connection and sign-in.",
-        )
-    })?;
+    )];
+    // try_join cancels the other exchange on a known failure instead of letting
+    // a hanging peer hide it behind the outer timeout and trigger offline
+    // fallback after Microsoft already refused one of the tickets.
+    let (ms_device_token, user_token) = tokio::try_join!(
+        async {
+            xodus::api::live::exchange_device_token_cached(
+                tokens,
+                client,
+                dev_token.clone(),
+                client_id.clone(),
+                "www.microsoft.com".to_owned(),
+                Some(soap::PolicyReference::mbi_ssl()),
+            )
+            .await
+            .map_err(|error| {
+                ticket_failure(
+                    &error,
+                    "Microsoft device-ticket request failed. Check your connection and sign-in.",
+                )
+            })
+        },
+        async {
+            xodus::api::live::exchange_user_token(
+                client,
+                legacy,
+                user.username.clone(),
+                dev_token.clone(),
+                None,
+                Some("Silent".to_string()),
+                client_id.clone(),
+                &licensing_policies,
+            )
+            .await
+            .map_err(|error| {
+                ticket_failure(
+                    &error,
+                    "Microsoft user-ticket request failed. Check your connection and sign-in.",
+                )
+            })
+        }
+    )?;
 
     let ms_device_token =
         Token::try_from(ms_device_token).map_err(|error| other(error.to_string()))?;

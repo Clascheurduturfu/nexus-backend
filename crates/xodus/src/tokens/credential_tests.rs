@@ -419,3 +419,34 @@ fn credential_account_logout_preserves_the_registered_device() {
     manager.remove_all_accounts_and_device().unwrap();
     assert!(manager.get_device_license().is_err());
 }
+
+#[test]
+fn derived_ticket_cache_is_persistent_bounded_by_expiry_and_cleared_on_logout() {
+    let persistent = Arc::new(MemoryBackend::default());
+    let first = TokenManager::new(persistent.clone(), Arc::new(MemoryBackend::default()));
+    first.save_user_session(user("synthetic"), session_tokens("synthetic-user-ticket")).unwrap();
+    first.save_device_token(super::PASSPORT_STS.into(), Token::Compact("synthetic-device-ticket".into())).unwrap();
+    let value: crate::models::xbox::XstsResponse = serde_json::from_value(serde_json::json!({
+        "NotAfter": "2099-01-01T00:00:00Z", "Token": "synthetic-xsts",
+        "DisplayClaims": {"xui": [{"uhs": "hash", "xid": "1"}]}
+    })).unwrap();
+    first.cache_xsts("inert-audience", &value);
+    let expires = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap().as_secs() + 300;
+    first.store_cached_exchange(b"single-process-seed", b"\"synthetic-response\"", expires).unwrap();
+
+    // A fresh manager/process has different ephemeral storage but the same
+    // persistent store. Both entries must be usable there without mutating keys.
+    let second = TokenManager::new(persistent.clone(), Arc::new(MemoryBackend::default()));
+    assert!(second.get_cached_xsts("inert-audience").is_some());
+    assert_eq!(second.cached_exchange(b"single-process-seed"), Some(b"\"synthetic-response\"".to_vec()));
+    second.remove_cached_xsts("inert-audience");
+    assert!(TokenManager::new(persistent.clone(), Arc::new(MemoryBackend::default()))
+        .get_cached_xsts("inert-audience").is_none());
+    second.remove_persistent().unwrap();
+    assert_eq!(persistent.get("xsts-cache-v1").unwrap(), None);
+    assert_eq!(persistent.get("exchange-cache-v1").unwrap(), None);
+    let third = TokenManager::new(persistent, Arc::new(MemoryBackend::default()));
+    assert!(third.cached_exchange(b"single-process-seed").is_none());
+    assert!(third.get_cached_xsts("inert-audience").is_none());
+}

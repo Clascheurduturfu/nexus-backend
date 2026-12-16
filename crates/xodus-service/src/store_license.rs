@@ -279,14 +279,15 @@ async fn issue(context: &SimpleContext, request: StoreLicenseTokenRequest)
     let puid = account.puid.clone();
     // Same genuine MSA audience/client used by upstream's content licensing.
     let client_id = "{d6d5a677-0872-4ab0-9442-bb792fce85c5}";
-    let device_response = xodus::api::live::exchange_device_token(&context.client, device.clone(),
-        client_id.into(), "www.microsoft.com".into(), Some(soap::PolicyReference::mbi_ssl()))
-        .await.map_err(|_| FAIL)?;
+    let licensing_policies=[("www.microsoft.com".into(), Some(soap::PolicyReference::mbi_ssl()))];
+    let (device_response,user_response)=tokio::try_join!(
+        async { xodus::api::live::exchange_device_token_cached(context.tokens(), &context.client, device.clone(),
+            client_id.into(), "www.microsoft.com".into(), Some(soap::PolicyReference::mbi_ssl())).await.map_err(|_| FAIL) },
+        async { xodus::api::live::exchange_user_token(&context.client, user_sts,
+            account.username.clone(), device.clone(), None, Some("Silent".into()), client_id.into(),
+            &licensing_policies).await.map_err(|_| FAIL) }
+    )?;
     let device_token = device_license_ticket(device_response)?;
-    let user_response = xodus::api::live::exchange_user_token(&context.client, user_sts,
-        account.username.clone(), device, None, Some("Silent".into()), client_id.into(),
-        &[("www.microsoft.com".into(), Some(soap::PolicyReference::mbi_ssl()))])
-        .await.map_err(|_| FAIL)?;
     let response = match user_response {
         ExchangeUserTokenOutcome::Issued(soap::BodyContent::RequestSecurityTokenResponseCollection(collection)) =>
             collection.security_tokens.into_iter().find(|r| user_ticket_type(&r.token_type)).ok_or(FAIL)?,

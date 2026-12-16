@@ -438,7 +438,9 @@ impl TokenManager {
             self.remember_player_login_unlocked(&s, &c)?;
         }
         s.slot_mut(role).replace(Some(c));
-        self.write_accounts_unlocked(&s)
+        self.write_accounts_unlocked(&s)?;
+        self.clear_derived_ticket_caches();
+        Ok(())
     }
     // v2 must be durably verified before deleting obsolete credentials. A
     // cleanup error leaves the signed-out tombstone authoritative and reported.
@@ -479,10 +481,9 @@ impl TokenManager {
             s.player.replace(None);
         }
         self.write_accounts_unlocked(&s)?;
-        if store {
-            self.remove_legacy_accounts_unlocked()?;
-        }
-        Ok(())
+        let cleanup = if store { self.remove_legacy_accounts_unlocked() } else { Ok(()) };
+        self.clear_derived_ticket_caches();
+        cleanup
     }
     /// One coherent projection, including an explicit player without Store sign-in.
     pub fn account_users(&self) -> Result<(Option<User>, Option<User>), TokenStoreError> {
@@ -520,6 +521,7 @@ impl TokenManager {
         if registration {
             self.persistent.remove(keys::DEV_LICENSE)?;
         }
+        self.clear_derived_ticket_caches();
         cleanup
     }
     pub fn remove_all_accounts_and_device(&self) -> Result<(), TokenStoreError> {

@@ -21,6 +21,41 @@ mod keys {
     pub const USER_TOKENS: &str = "user-tokens";
     pub const USER_INFO: &str = "user-DA";
     pub const USER_SESSION: &str = "user-session";
+    pub const XSTS_CACHE: &str = "xsts-cache-v1";
+    pub const EXCHANGE_CACHE: &str = "exchange-cache-v1";
+}
+
+const CACHE_LIMIT: usize = 8;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct CacheEntry {
+    expires: u64,
+    body: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CacheRecord {
+    schema: u32,
+    entries: HashMap<String, CacheEntry>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn cache_digest(domain: &str, parts: &[&[u8]]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(domain.as_bytes());
+    hash.update([0u8]);
+    for part in parts {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -203,18 +238,124 @@ impl TokenManager {
         self.save_role_session(AccountRole::License,user,tokens)
     }
 
-    // ---- Ephemeral XSTS-by-relying-party cache --------------------------------
+    // ---- Short-lived derived-ticket caches -------------------------------------
+    // Records are in the persistent store so separate CLI/service processes can
+    // reuse a not-yet-expired exchange, but every key is bound to the stored
+    // device/user ticket or device ticket + exchange target. Entries are removed
+    // on sign-out and account changes; the expiration check has a 30 second margin.
+
+    fn read_cache(&self, key: &str) -> HashMap<String, CacheEntry> {
+        let Ok(Some(bytes)) = self.persistent.get(key) else {
+            return HashMap::new();
+        };
+        serde_json::from_slice::<CacheRecord>(&bytes)
+            .ok()
+            .filter(|record| record.schema == 1)
+            .map(|record| record.entries)
+            .unwrap_or_default()
+    }
+
+    fn write_cache(&self, key: &str, entries: &HashMap<String, CacheEntry>) -> Result<(), TokenStoreError> {
+        let bytes = serde_json::to_vec(&CacheRecord { schema: 1, entries: entries.clone() })?;
+        if bytes.len() > 60 * 1024 {
+            return Err(TokenStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Derived-ticket cache exceeds its storage bound",
+            )));
+        }
+        Self::write_verified(&*self.persistent, key, &bytes)
+    }
+
+    fn insert_cache_entry(&self, record: &str, key: String, expires: u64, body: String) -> Result<(), TokenStoreError> {
+        if expires <= unix_now().saturating_add(30) {
+            return Ok(());
+        }
+        let _guard = self.persistent_update()?;
+        let mut entries = self.read_cache(record);
+        entries.retain(|_, entry| entry.expires > unix_now().saturating_add(30));
+        if !entries.contains_key(&key) && entries.len() >= CACHE_LIMIT {
+            if let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires)
+                .map(|(key, _)| key.clone())
+            {
+                entries.remove(&oldest);
+            }
+        }
+        entries.insert(key, CacheEntry { expires, body });
+        self.write_cache(record, &entries)
+    }
+
+    fn remove_cache_entry(&self, record: &str, key: &str) -> Result<(), TokenStoreError> {
+        let _guard = self.persistent_update()?;
+        let mut entries = self.read_cache(record);
+        if entries.remove(key).is_some() {
+            self.write_cache(record, &entries)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_derived_ticket_caches(&self) {
+        let _ = self.persistent.remove(keys::XSTS_CACHE);
+        let _ = self.persistent.remove(keys::EXCHANGE_CACHE);
+    }
+
+    pub fn cached_exchange(&self, seed: &[u8]) -> Option<Vec<u8>> {
+        let key = cache_digest("nexus-device-exchange-v1", &[seed]);
+        let entries = self.read_cache(keys::EXCHANGE_CACHE);
+        let entry = entries.get(&key)?;
+        if entry.expires <= unix_now().saturating_add(30) {
+            return None;
+        }
+        Some(entry.body.as_bytes().to_vec())
+    }
+
+    pub fn store_cached_exchange(&self, seed: &[u8], body: &[u8], expires: u64) -> Result<(), TokenStoreError> {
+        let key = cache_digest("nexus-device-exchange-v1", &[seed]);
+        let body = std::str::from_utf8(body)
+            .map_err(|_| TokenStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Derived-ticket exchange response is not UTF-8",
+            )))?
+            .to_owned();
+        self.insert_cache_entry(keys::EXCHANGE_CACHE, key, expires, body)
+    }
+
+    fn xsts_cache_key(&self, relying_party: &str) -> Option<String> {
+        let device = serde_json::to_vec(&self.get_device_sts_token().ok()?).ok()?;
+        let user = serde_json::to_vec(&self.get_user_sts_token().ok()?).ok()?;
+        Some(cache_digest("nexus-xsts-cache-v1", &[
+            relying_party.as_bytes(),
+            &device,
+            &user,
+        ]))
+    }
 
     pub fn get_cached_xsts(&self, relying_party: &str) -> Option<XstsResponse> {
-        let bytes = self.ephemeral.get(relying_party).ok()??;
-        serde_json::from_slice(&bytes).ok()
+        if let Some(bytes) = self.ephemeral.get(relying_party).ok().flatten() {
+            if let Ok(token) = serde_json::from_slice(&bytes) {
+                return Some(token);
+            }
+        }
+        let key = self.xsts_cache_key(relying_party)?;
+        let entries = self.read_cache(keys::XSTS_CACHE);
+        let entry = entries.get(&key)?;
+        if entry.expires <= unix_now().saturating_add(30) {
+            return None;
+        }
+        serde_json::from_str(&entry.body).ok()
     }
 
     pub fn cache_xsts(&self, relying_party: &str, token: &XstsResponse) {
         self.cache_xsts_response(relying_party, token);
     }
 
-    pub fn remove_cached_xsts(&self,key:&str){let _=self.ephemeral.remove(key);}
+    pub fn remove_cached_xsts(&self,key:&str){
+        let _=self.ephemeral.remove(key);
+        if let Some(pkey)=self.xsts_cache_key(key) {
+            let _=self.remove_cache_entry(keys::XSTS_CACHE,&pkey);
+        }
+    }
 
     fn cache_xsts_response(&self, key: &str, token: &XstsResponse) {
         let Ok(bytes) = serde_json::to_vec(token) else {
@@ -226,6 +367,14 @@ impl TokenManager {
         let _ = self
             .ephemeral
             .set_with_expiry(key, &bytes, Instant::now() + remaining);
+        let expires=u64::try_from(token.not_after.timestamp()).unwrap_or(0);
+        if expires <= unix_now().saturating_add(30) {
+            return;
+        }
+        let Ok(body)=std::str::from_utf8(&bytes).map(str::to_owned) else { return; };
+        if let Some(pkey)=self.xsts_cache_key(key) {
+            let _=self.insert_cache_entry(keys::XSTS_CACHE,pkey,expires,body);
+        }
     }
 
     // ---- shared TokenStore read/modify/write helper ---------------------------
