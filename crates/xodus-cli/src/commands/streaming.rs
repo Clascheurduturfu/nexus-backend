@@ -552,24 +552,26 @@ where
         Ok(identity) => identity,
         Err(error) => { failure::report(&error); return ExitCode::FAILURE; }
     };
-    let installed_journal = match resume::Journal::open_with_identity(out, &identity) {
-        Ok(journal) => std::sync::Arc::new(std::sync::Mutex::new(journal)),
-        Err(error) => { eprintln!("Unable to prepare download checkpoints: {error}"); return ExitCode::FAILURE; }
-    };
     let stage = if !final_path.exists() && !recovering { None } else {
         match update::staging(out) {
             Ok(stage) => Some(stage),
             Err(error) => { failure::report(&error); return ExitCode::FAILURE; }
         }
     };
+    let (installed, staged) = match resume::Journal::open_package(out, stage.as_deref(), &identity, &rfiles) {
+        Ok(journals) => journals,
+        Err(error) => {
+            eprintln!("NEXUS_TRANSFER_DIAGNOSTIC_V1 checkpoint-recovery 0");
+            eprintln!("Unable to prepare download checkpoints: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     if stage.is_some() {
-        pending.retain(|(name,file)| !update::completed(&installed_journal.lock().unwrap(),out,name,file));
+        pending.retain(|(name,file)| !update::completed(&installed,out,name,file));
     }
-    let journal = match &stage {
-        Some(stage) => match resume::Journal::open_with_identity(stage, &identity) {
-            Ok(journal) => std::sync::Arc::new(std::sync::Mutex::new(journal)),
-            Err(error) => { failure::report(&error); return ExitCode::FAILURE; }
-        },
+    let installed_journal = std::sync::Arc::new(std::sync::Mutex::new(installed));
+    let journal = match staged {
+        Some(journal) => std::sync::Arc::new(std::sync::Mutex::new(journal)),
         None => installed_journal.clone(),
     };
     let total_size: u64 = pending.iter().map(|(_,file)|file.length).sum();
