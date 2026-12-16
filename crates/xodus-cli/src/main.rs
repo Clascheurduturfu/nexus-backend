@@ -545,6 +545,27 @@ async fn run_main() -> ExitCode {
 
     if let Some(SubCommand::Library { json, market, read_only: true, binding_only }) = &args.command {
         let Some((selection, captured)) = &portable else {
+    // A saved-account listing is a local observation: use the read-only
+    // provider view rather than creating a write-ready profile or a probe.
+    if let (Some((selection, captured)), Some(SubCommand::SavedAccounts {
+        json, enable: false, use_account: None, forget: None,
+    })) = (&portable, &args.command)
+    {
+        return match xodus_portable_provider::PortableBackend::observed_saved_accounts(
+            selection, captured.profile_root.clone(),
+        ) {
+            Ok((enabled, accounts, active)) => {
+                if *json {
+                    println!("{}", saved_account_json(enabled, accounts, active));
+                } else {
+                    for name in accounts { println!("{name}"); }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => { error.report(); ExitCode::FAILURE }
+        };
+    }
+
             eprintln!("NEXUS_LIBRARY_DIAGNOSTIC_V1 portable-profile-required 0 0");
             return ExitCode::FAILURE;
         };
