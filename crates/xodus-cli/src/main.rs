@@ -271,6 +271,8 @@ enum SubCommand {
         set: Option<bool>,
         #[arg(long, default_value_t = false, help = "Acknowledge that Microsoft limits changes and allows one offline PC per account")]
         confirm: bool,
+        #[arg(long, conflicts_with_all = ["set", "confirm"], help = "Read status using the existing portable session without writing or renewing credentials")]
+        read_only: bool,
         #[arg(long = "license-cache", help = "Offline license directory (run --license-cache) to clear when this device is not, or is no longer, designated")]
         license_cache: Option<String>,
     },
@@ -346,6 +348,15 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if let Some(code) = dlc_view_launch::dispatch() { return code; }
     run_main()
+}
+
+fn http_client() -> Option<reqwest::Client> {
+    reqwest::ClientBuilder::new()
+        .user_agent(format!("xodus-cli/{}", env!("CARGO_PKG_VERSION")))
+        .connection_verbose(true)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .ok()
 }
 
 #[tokio::main]
@@ -534,17 +545,6 @@ async fn run_main() -> ExitCode {
         };
     }
 
-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
-    if let Some(SubCommand::StageMsixvc2(options)) = &args.command {
-        let Some((selection, captured)) = &portable else {
-            eprintln!("Select an already signed-in portable Store account with --credential-store portable --profile <id>.");
-            return ExitCode::FAILURE;
-        };
-        return msixvc2_install::run(options, selection, captured).await;
-    }
-
-    if let Some(SubCommand::Library { json, market, read_only: true, binding_only }) = &args.command {
-        let Some((selection, captured)) = &portable else {
     // A saved-account listing is a local observation: use the read-only
     // provider view rather than creating a write-ready profile or a probe.
     if let (Some((selection, captured)), Some(SubCommand::SavedAccounts {
@@ -566,6 +566,33 @@ async fn run_main() -> ExitCode {
         };
     }
 
+    // Offline-permission status is a read-only network operation. It observes
+    // the existing portable session without provisioning, renewing or writing
+    // any credential record.
+    if let (Some((selection, captured)), Some(SubCommand::OfflinePc {
+        set: None, read_only: true, license_cache, ..
+    })) = (&portable, &args.command)
+    {
+        let Some(client) = http_client() else {
+            eprintln!("Unable to initialize the HTTPS client. Check system CA certificates and TLS configuration.");
+            return ExitCode::FAILURE;
+        };
+        return commands::offline_pc::run_read_only(
+            &client, selection, captured.profile_root.clone(), license_cache.as_deref().map(std::path::Path::new),
+        ).await;
+    }
+
+    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    if let Some(SubCommand::StageMsixvc2(options)) = &args.command {
+        let Some((selection, captured)) = &portable else {
+            eprintln!("Select an already signed-in portable Store account with --credential-store portable --profile <id>.");
+            return ExitCode::FAILURE;
+        };
+        return msixvc2_install::run(options, selection, captured).await;
+    }
+
+    if let Some(SubCommand::Library { json, market, read_only: true, binding_only }) = &args.command {
+        let Some((selection, captured)) = &portable else {
             eprintln!("NEXUS_LIBRARY_DIAGNOSTIC_V1 portable-profile-required 0 0");
             return ExitCode::FAILURE;
         };
@@ -583,14 +610,9 @@ async fn run_main() -> ExitCode {
     }
 
     // Bound connection setup, not the duration of actual game downloads.
-    let client = match reqwest::ClientBuilder::new()
-        .user_agent(format!("xodus-cli/{}", env!("CARGO_PKG_VERSION")))
-        .connection_verbose(true)
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => {
+    let client = match http_client() {
+        Some(client) => client,
+        None => {
             eprintln!("Unable to initialize the HTTPS client. Check system CA certificates and TLS configuration.");
             return ExitCode::FAILURE;
         }
@@ -817,7 +839,7 @@ async fn run_main() -> ExitCode {
             ClepAction::Decrypt { data } => commands::clep::decrypt(data),
         },
         SubCommand::SpLicense { block } => commands::splicense::run(block),
-        SubCommand::OfflinePc { set, confirm, license_cache } => {
+        SubCommand::OfflinePc { set, confirm, license_cache, .. } => {
             commands::offline_pc::run(&client, &tokens, set, confirm, license_cache.as_deref().map(std::path::Path::new)).await
         }
     };
@@ -849,6 +871,12 @@ fn saved_account_json(enabled:bool,accounts:Vec<String>,active:Option<String>)->
 #[cfg(test)]
 mod account_cli_tests {
     use super::*;
+    #[test]
+    fn offline_permission_read_only_is_explicit_and_cannot_change_designation() {
+        assert!(CliArgs::try_parse_from(["xodus-cli", "offline-pc", "--read-only"]).is_ok());
+        assert!(CliArgs::try_parse_from(["xodus-cli", "offline-pc", "--read-only", "--set", "true", "--confirm"]).is_err());
+        assert!(CliArgs::try_parse_from(["xodus-cli", "offline-pc", "--read-only", "--confirm"]).is_err());
+    }
     #[test]
     fn account_logout_cannot_be_combined_with_device_reset_or_player_logout() {
         assert!(matches!(CliArgs::try_parse_from(["xodus-cli", "logout", "--accounts"]).unwrap().command,
