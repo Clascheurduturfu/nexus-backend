@@ -184,6 +184,34 @@ fn saved_xbox_players_are_encrypted_and_reopen_without_changing_the_store_accoun
 }
 
 #[test]
+fn saved_store_accounts_observation_is_read_only_and_never_creates_a_profile() {
+    use xodus::models::{secrets::{LegacyToken, Token, User}, soap::Timestamp};
+    use xodus::tokens::PASSPORT_STS;
+    use xodus_portable_provider::compose::{compose, profile_root, Composition};
+    let scratch = Scratch::new("saved-accounts");
+    let selection = selection("accounts");
+    let root = profile_root(&scratch.0, "accounts").unwrap();
+    assert_eq!(PortableBackend::observed_saved_accounts(&selection, root.clone()).unwrap(), (false, Vec::new(), None));
+    assert!(!root.exists());
+    let tokens = match compose(&selection, root.clone()).unwrap() {
+        Composition::Portable { tokens, .. } => tokens,
+        _ => panic!("must never use keyring"),
+    };
+    let user = User { puid: "puid-synthetic".into(), username: "synthetic@example.invalid".into() };
+    let ticket = std::collections::HashMap::from([(PASSPORT_STS.into(), Token::Legacy(LegacyToken {
+        key_name: None, token: "fixture-store-ticket".into(), binary_secret: None, tpm_key: None,
+        lifetime: Timestamp { id: None, created: "2000-01-01T00:00:00Z".into(), expires: "2099-01-01T00:00:00Z".into() },
+    }))]);
+    tokens.save_user_session(user, ticket).unwrap();
+    tokens.enable_saved_accounts().unwrap();
+    drop(tokens);
+    let (enabled, accounts, active) = PortableBackend::observed_saved_accounts(&selection, root).unwrap();
+    assert!(enabled);
+    assert_eq!(accounts, ["synthetic@example.invalid"]);
+    assert_eq!(active.as_deref(), Some("synthetic@example.invalid"));
+}
+
+#[test]
 fn marker_claim_waits_for_the_existing_global_guard() {
     let scratch = Scratch::new("marker-guard");
     let store = nexus_portable_credentials::PortableCredentialStore::open(

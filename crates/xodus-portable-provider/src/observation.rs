@@ -45,6 +45,14 @@ impl PortableBackend {
         Ok(Self::observe(selection, root, TokenManager::saved_player_status)?.unwrap_or_default())
     }
 
+    /// Metadata-only view of saved Store accounts. A missing profile is the
+    /// empty projection; this path never creates a key, marker or write probe.
+    pub fn observed_saved_accounts(selection: &super::ProviderSelection, root: std::path::PathBuf)
+        -> Result<(bool, Vec<String>, Option<String>), TokenStoreError> {
+        Ok(Self::observe(selection, root, TokenManager::saved_account_status)?
+            .unwrap_or((false, Vec::new(), None)))
+    }
+
     /// Capture only the materialized Store session and existing device token.
     /// The observation guard is dropped before either token can be used on the
     /// network. A legacy session that needs migration cannot take this path.

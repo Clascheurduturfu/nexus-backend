@@ -75,6 +75,78 @@ pub async fn run(
             return ExitCode::FAILURE;
         }
     };
+    let authorization=xsts.authorization_header_value();
+    request_status(client, authorization, set, || tokens.validate_user_token_snapshot(&snapshot).is_ok(), license_cache).await
+}
+
+/// Read the existing portable Store session without provisioning, renewing,
+/// writing tokens or taking a launcher profile lock. The status request is
+/// authenticated from the observed session/device ticket; both are revalidated
+/// before the request and before the result is accepted.
+pub async fn run_read_only(
+    client: &reqwest::Client,
+    selection: &xodus_portable_provider::ProviderSelection,
+    root: std::path::PathBuf,
+    license_cache: Option<&std::path::Path>,
+) -> ExitCode {
+    let (snapshot, device) = match xodus_portable_provider::PortableBackend::observe_store_session(selection, root.clone()) {
+        Ok((snapshot, Some(device))) => (snapshot, device),
+        Ok(_) => {
+            diagnostic("read-only-session-missing-device-ticket", 0);
+            eprintln!("Offline permissions need a signed-in portable Store session with an existing device ticket.");
+            return ExitCode::FAILURE;
+        }
+        Err(_) => {
+            diagnostic("read-only-session-unavailable", 0);
+            eprintln!("The portable Store session could not be read. Sign in again while online.");
+            return ExitCode::FAILURE;
+        }
+    };
+    let xodus::models::secrets::Token::Legacy(device) = device else {
+        diagnostic("read-only-session-device-ticket", 0);
+        eprintln!("The stored device ticket is not usable for an offline-permission check.");
+        return ExitCode::FAILURE;
+    };
+    let (_authenticator, sisu, device) =
+        match xodus::auth::do_sisu_role_read_only(client, &snapshot, &device, CLIENT_ID, TITLE_ID).await {
+            Ok(result) => result,
+            Err(_) => {
+                diagnostic("device-sign-in", 0);
+                eprintln!("Xbox device sign-in for the offline-permission request failed. Check your connection and sign-in.");
+                return ExitCode::FAILURE;
+            }
+        };
+    let xsts = match xodus::auth::get_xsts_token(
+        Some(&device),
+        Some(&sisu.title_token),
+        Some(&sisu.user_token),
+        RELYING_PARTY,
+    )
+    .await
+    {
+        Ok(token) => token,
+        Err(_) => {
+            diagnostic("xsts", 0);
+            eprintln!("Xbox authorization for the offline-permission request failed. Check your connection and sign-in.");
+            return ExitCode::FAILURE;
+        }
+    };
+    let authorization=xsts.authorization_header_value();
+    let validate_root=root.clone();
+    let validate_selection=selection.clone();
+    let validate=|| xodus_portable_provider::PortableBackend::validate_observed_store_session(
+        &validate_selection, validate_root.clone(), &snapshot,
+    ).is_ok();
+    request_status(client, authorization, None, validate, license_cache).await
+}
+
+async fn request_status(
+    client: &reqwest::Client,
+    authorization: String,
+    set: Option<bool>,
+    validate: impl Fn() -> bool,
+    license_cache: Option<&std::path::Path>,
+) -> ExitCode {
     let correlation = format!(
         "{}.0",
         BASE64_STANDARD.encode(uuid::Uuid::new_v4().as_bytes()).trim_end_matches('=')
@@ -85,9 +157,9 @@ pub async fn run(
             .post(format!("{ENDPOINT}/{value}"))
             .header("Content-Length", "0"),
     };
-    if tokens.validate_user_token_snapshot(&snapshot).is_err(){diagnostic("account-changed",0);return ExitCode::FAILURE;}
+    if !validate(){diagnostic("account-changed",0);return ExitCode::FAILURE;}
     let response = request
-        .header("Authorization", xsts.authorization_header_value())
+        .header("Authorization", authorization.as_str())
         .header("Accept", "application/json")
         .header("Accept-Language", "en-US")
         .header("X-MS-API-Version", "1.0")
@@ -126,7 +198,7 @@ pub async fn run(
         eprintln!("Microsoft returned an unrecognized offline-permission response.");
         return ExitCode::FAILURE;
     };
-    if tokens.validate_user_token_snapshot(&snapshot).is_err(){diagnostic("account-changed",0);return ExitCode::FAILURE;}
+    if !validate(){diagnostic("account-changed",0);return ExitCode::FAILURE;}
     diagnostic("ok", status);
     println!("{summary}");
     if let Some(root) = license_cache
@@ -198,6 +270,19 @@ mod tests {
         // A declined change keeps whatever the status says.
         assert!(!designation_revokes(Some(false), &status(true, false)));
         assert!(designation_revokes(Some(true), &status(false, false)));
+    }
+
+    #[tokio::test]
+    async fn read_only_status_refuses_a_missing_profile_without_creating_it() {
+        let base = std::env::temp_dir().join(format!("nexus-offline-readonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let selection = xodus_portable_provider::ProviderSelection::parse(Some("portable"), Some("synthetic"))
+            .unwrap().unwrap();
+        let root = xodus_portable_provider::compose::profile_root(&base, "synthetic").unwrap();
+        let code = run_read_only(&reqwest::Client::new(), &selection, root.clone(), None).await;
+        assert_ne!(code, ExitCode::SUCCESS);
+        assert!(!root.exists(), "a status read must not create the portable profile");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

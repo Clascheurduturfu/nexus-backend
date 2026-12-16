@@ -204,7 +204,7 @@ fn streaming_ntfs_empty_files_preserve_legacy_checkpoint_and_resume_bytes() {
     let journal_path = path.join(".nexus-streaming-v1.jsonl");
     let pending = update::pending(path, &segments, &segments, false).unwrap();
     let identity = resume::Journal::identity("same-package", &segments).unwrap();
-    let resumed = resume::Journal::open_with_identity(path, &identity).unwrap();
+    let (resumed, _) = resume::Journal::open_package(path, None, &identity, &segments).unwrap();
     assert_eq!(pending.len(), 1);
     assert!(pending.iter().all(|(name, file)| update::completed(&resumed, path, name, file)));
     let old_journal = fs::read(&journal_path).unwrap();

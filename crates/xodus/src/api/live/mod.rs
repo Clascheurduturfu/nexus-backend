@@ -136,6 +136,38 @@ pub async fn exchange_device_token(
     }
 }
 
+pub async fn exchange_device_token_cached(
+    tokens: &crate::tokens::TokenManager,
+    client: &reqwest::Client,
+    token: LegacyToken,
+    hosting_app: String,
+    scope: String,
+    policy: Option<soap::PolicyReference>,
+) -> Result<soap::RequestSecurityTokenResponse, rst::RSTError> {
+    let seed = serde_json::to_vec(&serde_json::json!({
+        "token": &token,
+        "hosting_app": &hosting_app,
+        "scope": &scope,
+        "policy": &policy,
+    }))
+    .unwrap_or_default();
+    if let Some(body) = tokens.cached_exchange(&seed) {
+        if let Ok(response) = serde_json::from_slice(&body) {
+            return Ok(response);
+        }
+    }
+    let response = exchange_device_token(client, token, hosting_app, scope, policy).await?;
+    let expires = chrono::DateTime::parse_from_rfc3339(&response.lifetime.expires)
+        .ok()
+        .and_then(|time| u64::try_from(time.timestamp()).ok());
+    if let Some(expires) = expires {
+        if let Ok(body) = serde_json::to_vec(&response) {
+            let _ = tokens.store_cached_exchange(&seed, &body, expires);
+        }
+    }
+    Ok(response)
+}
+
 // Each parameter maps directly to a distinct SOAP request field; grouping them
 // into a params struct would just move the sprawl rather than reduce it.
 #[allow(clippy::too_many_arguments)]

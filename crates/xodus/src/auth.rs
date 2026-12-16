@@ -221,6 +221,84 @@ pub async fn do_sisu_role(
     Ok((auth, resp, data))
 }
 
+/// Read-only sign-in exchange for status queries. The caller supplies an
+/// already observed session and device ticket; this path never persists a
+/// refreshed user token or mutates the credential store.
+pub async fn do_sisu_role_read_only(
+    client: &Client,
+    snapshot: &crate::tokens::UserTokenSnapshot,
+    device_token: &crate::models::secrets::LegacyToken,
+    client_id: &str,
+    title_id: i64,
+) -> Result<
+    (
+        XalAuthenticator,
+        xal::response::SisuRPSAuthorizationResponse,
+        xal::response::DeviceToken,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let Token::Legacy(token) = snapshot.token() else {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "error",
+        )));
+    };
+    let scope = "xboxlive.signin";
+    let device_token_resp: soap::RequestSecurityTokenResponse =
+        crate::api::live::exchange_device_token(
+            client,
+            device_token.clone(),
+            "{28C08266-F973-4AE6-FFE4-409B249F138F}".to_string(),
+            "scope=service::user.auth.xboxlive.com::MBI_SSL&api-version=2.0".to_owned(),
+            Some(soap::PolicyReference::token_broker()),
+        )
+        .await?;
+    let Token::Compact(ms_device_token) = Token::try_from(device_token_resp)? else {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "error",
+        )));
+    };
+    let user_token = crate::api::live::exchange_user_token(
+        client,
+        token,
+        "USERNAME".to_string(),
+        device_token.clone(),
+        None,
+        Some("Silent".to_string()),
+        client_id.to_string(),
+        &[
+            (
+                format!("scope={scope}&api-version=2.0&clientid={client_id}"),
+                Some(soap::PolicyReference::token_broker()),
+            ),
+            ("http://Passport.NET/tb".to_string(), None),
+        ],
+    )
+    .await?;
+    let (user_token, _refreshed) = sisu_user_tokens(user_token)?;
+    let mut auth = XalAuthenticator::new(
+        XalAppParameters {
+            client_id: client_id.to_owned(),
+            title_id: Some(title_id.to_string()),
+            auth_scopes: vec![],
+            redirect_uri: None,
+            client_secret: None,
+        },
+        xal::XalClientParameters {
+            user_agent: "XAL GRTS 2025.11.20251105.000".to_string(),
+            device_type: DeviceType::WIN32,
+            client_version: "10.0.22621".to_string(),
+            query_display: String::new(),
+        },
+        "RETAIL".to_owned(),
+    );
+    let data = auth.get_device_token_rps(ms_device_token.to_owned()).await?;
+    let resp = auth.sisu_authorize_rps(&user_token, &data.token, None).await?;
+    Ok((auth, resp, data))
+}
+
 #[ignore]
 #[tokio::test]
 async fn test_minecraft_win_auth() {
