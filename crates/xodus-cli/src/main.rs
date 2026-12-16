@@ -266,6 +266,7 @@ enum SubCommand {
         block: String,
     },
     #[command(about = "Show or change whether this device is the account's designated offline PC (JSON on stdout)")]
+    #[command(after_help = "Nexus capabilities: offline-pc-read-only-v1")]
     OfflinePc {
         #[arg(long, help = "Designate (true) or undesignate (false) this device; requires --confirm")]
         set: Option<bool>,
@@ -876,6 +877,16 @@ mod account_cli_tests {
         assert!(CliArgs::try_parse_from(["xodus-cli", "offline-pc", "--read-only"]).is_ok());
         assert!(CliArgs::try_parse_from(["xodus-cli", "offline-pc", "--read-only", "--set", "true", "--confirm"]).is_err());
         assert!(CliArgs::try_parse_from(["xodus-cli", "offline-pc", "--read-only", "--confirm"]).is_err());
+    }
+    #[test]
+    fn offline_permission_read_only_advertises_its_capability() {
+        use clap::CommandFactory;
+        let mut command = CliArgs::command();
+        let mut help = Vec::new();
+        command.find_subcommand_mut("offline-pc").unwrap().write_long_help(&mut help).unwrap();
+        let help = String::from_utf8(help).unwrap();
+        assert!(help.lines().any(|line| line == "Nexus capabilities: offline-pc-read-only-v1"));
+        assert!(help.split_whitespace().any(|word| word == "--read-only"));
     }
     #[test]
     fn account_logout_cannot_be_combined_with_device_reset_or_player_logout() {
