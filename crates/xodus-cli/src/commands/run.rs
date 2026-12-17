@@ -297,7 +297,7 @@ fn launch_image_error(name: &str, operation: &str, error: std::io::Error) -> std
 }
 
 async fn open_launch_image(path: &Path, name: &str, content: &SegmentFile) -> std::io::Result<File> {
-    let expected = content.stored_length().map_err(|e| launch_image_error(name, "invalid metadata", e))?;
+    let expected = content.min_ciphertext_length().map_err(|e| launch_image_error(name, "invalid metadata", e))?;
     let file = File::open(path).await.map_err(|e| launch_image_error(name, "could not open local file", e))?;
     let metadata = file.metadata().await.map_err(|e| launch_image_error(name, "could not inspect local file", e))?;
     if !metadata.is_file() {
@@ -1340,7 +1340,7 @@ mod tests {
 
     #[tokio::test]
     async fn launch_image_preflight_rejects_incomplete_ciphertext_with_file_and_size_without_writing() {
-        for size in [0usize, 4095, 5000, 8191] {
+        for size in [0usize, 4095, 5000, 5007] {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("Game.exe");
             let original = vec![7u8; size];
@@ -1349,7 +1349,7 @@ mod tests {
             let error = open_launch_image(&path, "Bin\\Game.exe", &content).await.unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
             let message = error.to_string();
-            assert!(message.contains("Game.exe") && message.contains("expected at least 8192 bytes") && message.contains(&format!("found {size}")));
+            assert!(message.contains("Game.exe") && message.contains("expected at least 5008 bytes") && message.contains(&format!("found {size}")));
             assert!(message.contains("retry installation"));
             assert!(!message.contains(root.path().to_str().unwrap()));
             assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -1365,6 +1365,23 @@ mod tests {
             let original = vec![9u8; stored];
             std::fs::write(&path, &original).unwrap();
             let content = SegmentFile { offset: 0, length, keep_encrypted: encrypted, data_hashs: vec![] };
+            let mut input = open_launch_image(&path, "Game.exe", &content).await.unwrap();
+            let mut read = vec![];
+            input.read_to_end(&mut read).await.unwrap();
+            assert_eq!(read, original);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_image_preflight_accepts_unpadded_block_aligned_encrypted_images_without_changes() {
+        use tokio::io::AsyncReadExt;
+        for (length, on_disk) in [(1u64, 16usize), (4608, 4608), (5000, 5008)] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("Game.exe");
+            let original = vec![9u8; on_disk];
+            std::fs::write(&path, &original).unwrap();
+            let content = SegmentFile { offset: 0, length, keep_encrypted: true, data_hashs: vec![] };
             let mut input = open_launch_image(&path, "Game.exe", &content).await.unwrap();
             let mut read = vec![];
             input.read_to_end(&mut read).await.unwrap();

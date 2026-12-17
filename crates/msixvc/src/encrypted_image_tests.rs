@@ -46,16 +46,51 @@ fn installation_region_requires_a_single_hash_described_physical_extent() {
 
 #[test]
 fn streaming_stored_length_distinguishes_plain_and_ciphertext_and_rejects_overflow() {
-    for (length, stored) in [(0,0), (1,4096), (4095,4096), (4096,4096), (4097,8192), (8192,8192)] {
+    for (length, stored, min_ct) in [
+        (0, 0, 0),
+        (1, 4096, 16),
+        (16, 4096, 16),
+        (4095, 4096, 4096),
+        (4096, 4096, 4096),
+        (4097, 8192, 4112),
+        (4608, 8192, 4608),
+        (5000, 8192, 5008),
+        (8192, 8192, 8192),
+    ] {
         let mut file = SegmentFile { offset: 0, length, keep_encrypted: true, data_hashs: vec![] };
         assert_eq!(file.stored_length().unwrap(), stored);
+        assert_eq!(file.min_ciphertext_length().unwrap(), min_ct);
         file.keep_encrypted = false;
         assert_eq!(file.stored_length().unwrap(), length);
+        assert_eq!(file.min_ciphertext_length().unwrap(), length);
     }
     let mut file = SegmentFile { offset: 0, length: u64::MAX, keep_encrypted: true, data_hashs: vec![] };
     assert!(file.stored_length().is_err());
+    assert!(file.min_ciphertext_length().is_err());
     file.keep_encrypted = false;
     assert_eq!(file.stored_length().unwrap(), u64::MAX);
+    assert_eq!(file.min_ciphertext_length().unwrap(), u64::MAX);
+}
+
+#[tokio::test]
+async fn streaming_unpadded_block_aligned_ciphertext_decrypts_identically_to_padded_pages() {
+    for length in [1u64, 16, 512, 4095, 4096, 4608, 5000, 8192, 1024 * 1024 + 512] {
+        let (xvd, content, key, plain, ciphertext) = fixture(length);
+        let min_ct = content.min_ciphertext_length().unwrap() as usize;
+        let mut image = vec![];
+        xvd.mount_mem_fd(&mut Cursor::new(&ciphertext[..min_ct]), &mut image, &content, key, |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(image, plain);
+        if min_ct > 0 {
+            let mut short = vec![];
+            let err = xvd
+                .mount_mem_fd(&mut Cursor::new(&ciphertext[..min_ct - 1]), &mut short, &content, key, |_, _| {})
+                .await
+                .unwrap_err();
+            assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+        }
+    }
 }
 
 #[tokio::test]

@@ -411,6 +411,21 @@ impl SegmentFile {
             .checked_mul(PAGE_SIZE as u64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "encrypted file length overflows"))
     }
+
+    /// Minimum ciphertext length required to decrypt `[0..length]` without loss.
+    /// XTS-AES in `crypt::decrypt_page_xts` transforms each 16-byte block
+    /// independently (no ciphertext stealing), so every byte in `[0..length]`
+    /// decrypts identically as long as every overlapping 16-byte block is present.
+    /// For 16-byte-aligned PE images (e.g. Windows Xbox-app installs stored at
+    /// logical size without trailing 4 KiB page padding), this equals `self.length`.
+    pub fn min_ciphertext_length(&self) -> io::Result<u64> {
+        if !self.keep_encrypted {
+            return Ok(self.length);
+        }
+        self.length.div_ceil(16)
+            .checked_mul(16)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "encrypted file length overflows"))
+    }
 }
 
 impl XvdFile {
@@ -1187,7 +1202,6 @@ impl XvdFile {
                 min((page_in_section - page_start) * 4096, sfile.length),
                 sfile.length,
             );
-            i.read_exact(&mut page).await?;
             let to_write = min(
                 PAGE_SIZE,
                 sfile.length as usize
@@ -1195,7 +1209,14 @@ impl XvdFile {
                         (page_in_section - page_start) as usize * 4096_usize,
                         sfile.length as usize,
                     ),
-            ) as usize;
+            );
+            if decrypt_all && tweak.is_some() && to_write < PAGE_SIZE {
+                let required = to_write.div_ceil(16) * 16;
+                i.read_exact(&mut page[..required]).await?;
+                page[required..].fill(0);
+            } else {
+                i.read_exact(&mut page).await?;
+            }
             let to_write = if let Some(tweak) = &tweak {
                 let tweak = tweak.with_data_unit(match &s.unwrap().data_units {
                     Some(units) => *units.get(page_in_section as usize).ok_or_else(|| {
